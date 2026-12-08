@@ -23,9 +23,9 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
-import java.util.Set;
-import java.util.stream.Collectors;
 
 @Configuration
 @EnableWebSecurity
@@ -97,17 +97,18 @@ public class SpringSecurityConfigs {
                 return;
             }
 
-            Set<String> roles = context.getPrincipal().getAuthorities().stream()
+            List<String> roles = new ArrayList<>(context.getPrincipal().getAuthorities().stream()
                     .map(authority -> authority.getAuthority())
                     .filter(authority -> authority.startsWith("ROLE_"))
                     .map(authority -> authority.substring("ROLE_".length()))
-                    .collect(Collectors.toUnmodifiableSet());
+                    .distinct()
+                    .toList());
             context.getClaims().claim("roles", roles);
             if (isIdToken) {
                 context.getClaims().claim("email", context.getPrincipal().getName());
             }
             if (isAccessToken) {
-                context.getClaims().audience(java.util.List.of(audience));
+                context.getClaims().audience(new ArrayList<>(List.of(audience)));
             }
         };
     }
