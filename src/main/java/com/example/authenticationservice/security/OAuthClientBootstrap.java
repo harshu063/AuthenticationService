@@ -17,6 +17,7 @@ import org.springframework.util.StringUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Set;
 import java.util.UUID;
 
 @Component
@@ -46,7 +47,18 @@ public class OAuthClientBootstrap implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
-        if (clients.findByClientId(clientId) != null) {
+        Set<String> scopes = Set.of(OidcScopes.OPENID, OidcScopes.PROFILE, OidcScopes.EMAIL, "catalog.read");
+        RegisteredClient existing = clients.findByClientId(clientId);
+        if (existing != null) {
+            if (!existing.getScopes().equals(scopes)
+                    || !existing.getRedirectUris().equals(Set.of(redirectUri))
+                    || !existing.getPostLogoutRedirectUris().equals(Set.of(postLogoutRedirectUri))) {
+                clients.save(RegisteredClient.from(existing)
+                        .scopes(values -> { values.clear(); values.addAll(scopes); })
+                        .redirectUris(values -> { values.clear(); values.add(redirectUri); })
+                        .postLogoutRedirectUris(values -> { values.clear(); values.add(postLogoutRedirectUri); })
+                        .build());
+            }
             return;
         }
         if (!StringUtils.hasText(clientSecret)) {
@@ -66,6 +78,7 @@ public class OAuthClientBootstrap implements ApplicationRunner {
                 .scope(OidcScopes.OPENID)
                 .scope(OidcScopes.PROFILE)
                 .scope(OidcScopes.EMAIL)
+                .scope("catalog.read")
                 .clientSettings(ClientSettings.builder()
                         .requireAuthorizationConsent(true)
                         .requireProofKey(true)
