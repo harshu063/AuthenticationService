@@ -7,8 +7,10 @@ import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.SignedJWT;
+import com.example.authenticationservice.security.OAuthClientBootstrap;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
@@ -69,8 +71,8 @@ class OidcMySqlIntegrationTests {
         registry.add("auth.bootstrap-client.enabled", () -> "true");
         registry.add("auth.bootstrap-client.client-id", () -> BROWSER_CLIENT_ID);
         registry.add("auth.bootstrap-client.client-secret", () -> BROWSER_CLIENT_SECRET);
-        registry.add("auth.bootstrap-client.redirect-uri", () -> "http://127.0.0.1:3000/api/auth/callback");
-        registry.add("auth.bootstrap-client.post-logout-redirect-uri", () -> "http://127.0.0.1:3000/");
+        registry.add("auth.bootstrap-client.redirect-uri", () -> "http://localhost:8080/login/oauth2/code/platform-bff");
+        registry.add("auth.bootstrap-client.post-logout-redirect-uri", () -> "http://localhost:5173/");
     }
 
     @Autowired
@@ -85,6 +87,9 @@ class OidcMySqlIntegrationTests {
     @Autowired
     private PasswordEncoder passwordEncoder;
 
+    @Autowired
+    private OAuthClientBootstrap browserBootstrap;
+
     @Test
     void persistsConfidentialPkceBrowserClient() {
         RegisteredClient client = clients.findByClientId(BROWSER_CLIENT_ID);
@@ -96,11 +101,30 @@ class OidcMySqlIntegrationTests {
                 .containsExactlyInAnyOrder(AuthorizationGrantType.AUTHORIZATION_CODE,
                         AuthorizationGrantType.REFRESH_TOKEN);
         assertThat(client.getScopes()).containsExactlyInAnyOrder(
-                OidcScopes.OPENID, OidcScopes.PROFILE, OidcScopes.EMAIL);
+                OidcScopes.OPENID, OidcScopes.PROFILE, OidcScopes.EMAIL, "catalog.read");
+        assertThat(client.getRedirectUris()).containsExactly("http://localhost:8080/login/oauth2/code/platform-bff");
+        assertThat(client.getPostLogoutRedirectUris()).containsExactly("http://localhost:5173/");
         assertThat(client.getClientSettings().isRequireProofKey()).isTrue();
         assertThat(client.getClientSettings().isRequireAuthorizationConsent()).isTrue();
         assertThat(passwordEncoder.matches(BROWSER_CLIENT_SECRET, client.getClientSecret())).isTrue();
         assertThat(client.getClientSecret()).doesNotContain(BROWSER_CLIENT_SECRET);
+    }
+
+    @Test
+    void refreshesPersistedBrowserClientWithoutReplacingItsSecret() {
+        RegisteredClient original = clients.findByClientId(BROWSER_CLIENT_ID);
+        clients.save(RegisteredClient.from(original)
+                .scopes(values -> values.remove("catalog.read"))
+                .redirectUris(values -> { values.clear(); values.add("http://localhost:3000/old-callback"); })
+                .build());
+
+        browserBootstrap.run(new DefaultApplicationArguments(new String[0]));
+
+        RegisteredClient refreshed = clients.findByClientId(BROWSER_CLIENT_ID);
+        assertThat(refreshed.getScopes()).contains("catalog.read");
+        assertThat(refreshed.getRedirectUris())
+                .containsExactly("http://localhost:8080/login/oauth2/code/platform-bff");
+        assertThat(refreshed.getClientSecret()).isEqualTo(original.getClientSecret());
     }
 
     @Test
