@@ -22,6 +22,7 @@ import org.springframework.security.oauth2.server.authorization.token.OAuth2Toke
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.LoginUrlAuthenticationEntryPoint;
 import org.springframework.security.web.util.matcher.MediaTypeRequestMatcher;
+import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -55,10 +56,13 @@ public class SpringSecurityConfigs {
     SecurityFilterChain applicationSecurityFilterChain(HttpSecurity http) throws Exception {
         http
                 .csrf(csrf -> csrf.ignoringRequestMatchers("/api/v1/auth/registrations"))
+                .headers(headers -> headers.referrerPolicy(policy -> policy.policy(
+                        ReferrerPolicyHeaderWriter.ReferrerPolicy.NO_REFERRER)))
                 .authorizeHttpRequests(authorize -> authorize
-                        .requestMatchers("/api/v1/auth/registrations", "/error").permitAll()
+                        .requestMatchers("/api/v1/auth/registrations", "/error", "/login", "/signup",
+                                "/forgot-password", "/reset-password", "/auth.css").permitAll()
                         .anyRequest().authenticated())
-                .formLogin(Customizer.withDefaults());
+                .formLogin(form -> form.loginPage("/login").permitAll());
 
         return http.build();
     }
