@@ -8,11 +8,18 @@ import com.nimbusds.jose.jwk.KeyUse;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.SignedJWT;
 import com.example.authenticationservice.security.OAuthClientBootstrap;
+import com.example.authenticationservice.repositories.UserRepository;
+import com.example.authenticationservice.services.AuthService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.DefaultApplicationArguments;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.mail.SimpleMailMessage;
+import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -35,13 +42,22 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.net.CookieManager;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.interfaces.RSAPrivateKey;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.verify;
 
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
@@ -89,6 +105,97 @@ class OidcMySqlIntegrationTests {
 
     @Autowired
     private OAuthClientBootstrap browserBootstrap;
+
+    @Autowired
+    private UserRepository users;
+
+    @Autowired
+    private AuthService authService;
+
+    @MockitoBean
+    private JavaMailSender mail;
+
+    @LocalServerPort
+    private int port;
+
+    @Test
+    void accountPagesExposeBrandedFormsAndCsrfTokens() {
+        for (String path : new String[]{"/login", "/signup", "/forgot-password"}) {
+            ResponseEntity<String> page = http.getForEntity(path, String.class);
+            assertThat(page.getStatusCode()).isEqualTo(HttpStatus.OK);
+            assertThat(page.getBody()).contains("Event Noti", "name=\"_csrf\"");
+        }
+    }
+
+    @Test
+    void signupFormCreatesAccountAndRecoveryDoesNotDiscloseUnknownEmail() throws Exception {
+        HttpClient browser = HttpClient.newBuilder()
+                .cookieHandler(new CookieManager())
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        String origin = "http://localhost:" + port;
+        HttpResponse<String> signup = browser.send(HttpRequest.newBuilder(URI.create(origin + "/signup"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        String csrf = Pattern.compile("name=\"_csrf\"[^>]*value=\"([^\"]+)\"")
+                .matcher(signup.body()).results().findFirst().orElseThrow().group(1);
+        HttpResponse<String> registered = browser.send(HttpRequest.newBuilder(URI.create(origin + "/signup"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("email=form-flow%40example.test&password=correct-horse-battery-staple&_csrf=" + URLEncoder.encode(csrf, StandardCharsets.UTF_8)))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(registered.statusCode()).isEqualTo(302);
+        assertThat(registered.headers().firstValue("Location").orElseThrow()).endsWith("/login?registered");
+        assertThat(users.findByEmail("form-flow@example.test")).isPresent();
+
+        HttpResponse<String> forgot = browser.send(HttpRequest.newBuilder(URI.create(origin + "/forgot-password"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        String forgotCsrf = Pattern.compile("name=\"_csrf\"[^>]*value=\"([^\"]+)\"")
+                .matcher(forgot.body()).results().findFirst().orElseThrow().group(1);
+        HttpResponse<String> unknown = browser.send(HttpRequest.newBuilder(URI.create(origin + "/forgot-password"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("email=unknown%40example.test&_csrf=" + URLEncoder.encode(forgotCsrf, StandardCharsets.UTF_8)))
+                .build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(unknown.statusCode()).isEqualTo(302);
+        assertThat(unknown.headers().firstValue("Location").orElseThrow()).endsWith("/forgot-password?sent");
+    }
+
+    @Test
+    void passwordResetLinkChangesPasswordOnce() throws Exception {
+        authService.signUp("reset-flow@example.test", "original-long-password");
+        HttpClient browser = HttpClient.newBuilder().cookieHandler(new CookieManager())
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+        String origin = "http://localhost:" + port;
+        HttpResponse<String> forgot = browser.send(HttpRequest.newBuilder(URI.create(origin + "/forgot-password"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        String csrf = Pattern.compile("name=\"_csrf\"[^>]*value=\"([^\"]+)\"")
+                .matcher(forgot.body()).results().findFirst().orElseThrow().group(1);
+        HttpResponse<String> requested = browser.send(HttpRequest.newBuilder(URI.create(origin + "/forgot-password"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString("email=reset-flow%40example.test&_csrf="
+                        + URLEncoder.encode(csrf, StandardCharsets.UTF_8))).build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(requested.statusCode()).isEqualTo(302);
+        ArgumentCaptor<SimpleMailMessage> sent = ArgumentCaptor.forClass(SimpleMailMessage.class);
+        verify(mail).send(sent.capture());
+        String token = Pattern.compile("token=([A-Za-z0-9_-]{43})")
+                .matcher(sent.getValue().getText()).results().findFirst().orElseThrow().group(1);
+
+        HttpResponse<String> reset = browser.send(HttpRequest.newBuilder(URI.create(origin + "/reset-password?token=" + token))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(reset.body()).contains("Update password");
+        String resetCsrf = Pattern.compile("name=\"_csrf\"[^>]*value=\"([^\"]+)\"")
+                .matcher(reset.body()).results().findFirst().orElseThrow().group(1);
+        String form = "token=" + token + "&password=updated-long-password&_csrf="
+                + URLEncoder.encode(resetCsrf, StandardCharsets.UTF_8);
+        HttpRequest post = HttpRequest.newBuilder(URI.create(origin + "/reset-password"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form)).build();
+        HttpResponse<String> changed = browser.send(post, HttpResponse.BodyHandlers.ofString());
+        assertThat(changed.statusCode()).isEqualTo(302);
+        assertThat(passwordEncoder.matches("updated-long-password",
+                users.findByEmail("reset-flow@example.test").orElseThrow().getPassword())).isTrue();
+        HttpResponse<String> replay = browser.send(post, HttpResponse.BodyHandlers.ofString());
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(replay.body()).contains("already been used");
+    }
 
     @Test
     void persistsConfidentialPkceBrowserClient() {
